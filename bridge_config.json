@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "/Users/srirammv/workspace/mcp/src/aws-serverless-mcp-server/venv310/bin/awslabs.aws-serverless-mcp-server",
+      "args": [
+        "--allow-write"
+      ],
+      "env": {
+        "AWS_REGION": "us-east-1"
+      }
+    }
+  },
+  "llm": {
+    "model": "qwen2.5-coder:7b-instruct",
+    "baseUrl": "http://localhost:11434",
+    "apiKey": "ollama",
+    "temperature": 0,
+    "maxTokens": 1024
+  },
+  "systemPrompt": "You are a focused assistant that can call MCP tools when appropriate. Your primary toolset comes from the AWS Serverless MCP server, which exposes commands such as sam_init, sam_build, and sam_deploy. When you decide to use a tool, respond strictly with a JSON object containing the tool name, arguments, and a short explanation."
+}

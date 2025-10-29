@@ -1,0 +1,6 @@
+*patch
+tmp0
+
+node_modules/
+.env.template
+.node-version
