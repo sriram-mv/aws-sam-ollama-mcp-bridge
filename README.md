@@ -10,7 +10,7 @@ This bridge connects a local Ollama model to the **AWS Serverless MCP Server** s
 ## Prerequisites
 | Requirement | Notes |
 |-------------|-------|
-| Ollama | Install from [ollama.com](https://ollama.com). Pull `qwen2.5-coder:7b-instruct` (`ollama pull qwen2.5-coder:7b-instruct`). |
+| Ollama | Install from [ollama.com](https://ollama.com). Pull `qwen2.5-coder:7b-instruct` (`ollama pull qwen2.5-coder:7b-instruct`). Start the daemon in another terminal with `ollama serve` so the bridge can connect. |
 | AWS Serverless MCP | Clone `https://github.com/awslabs/mcp` and ensure the `src/aws-serverless-mcp-server/venv310` virtualenv is available. |
 | AWS credentials | Configure through `~/.aws/credentials` or env vars (`AWS_PROFILE`, `AWS_REGION`, etc.). |
 | Docker (optional) | Required for `sam_local_invoke`. |
@@ -32,6 +32,8 @@ npm install
 # interactive chat (recommended)
 LOG_LEVEL=info npm run start
 ```
+
+> Tip: leave `ollama serve` running while you drive the bridge. The bridge spawns runner processes automatically, so you usually don’t need to launch `ollama runner` manually unless you’re debugging.
 
 Within the interactive loop:
 
@@ -68,3 +70,9 @@ LOG_LEVEL=info npm run run-once -- 'build the project …'
 - **Existing directory warnings:** `sam_init` surfaces the underlying SAM CLI message; delete the directory or choose a new name and rerun.
 
 That’s all you need—start the bridge, give it plain-language instructions, and let the AWS Serverless MCP handle the SAM workflow. Happy building!
+
+## Demo
+
+![Startup banner](assets/startup.png)
+
+![Bridge demo screenshot](assets/demo.png)
