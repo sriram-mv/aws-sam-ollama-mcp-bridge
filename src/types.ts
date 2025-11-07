@@ -14,6 +14,13 @@ export interface LLMConfig {
   systemPrompt?: string;
 }
 
+export interface LocalInvokeConfirmationContext {
+  projectDirectory: string;
+  resourceName: string;
+  runtime?: string;
+  architecture?: string;
+}
+
 export interface BridgeConfig {
   mcpServer: ServerParameters;        // Primary MCP
   mcpServers?: {                     // All MCPs including Flux, etc.
@@ -22,6 +29,9 @@ export interface BridgeConfig {
   mcpServerName: string;
   llmConfig: LLMConfig;
   systemPrompt?: string;
+  confirmLocalInvoke?: (
+    context: LocalInvokeConfirmationContext
+  ) => Promise<boolean>;
 }
 
 export interface Tool {

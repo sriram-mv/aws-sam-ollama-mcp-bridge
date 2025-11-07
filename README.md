@@ -5,6 +5,8 @@ This bridge connects a local Ollama model to the **AWS Serverless MCP Server** s
 ## Highlights
 - **Prompt-based workflow** – ask for “initialize a SAM project …” or “build … then locally invoke …” and the bridge runs the right commands.
 - **Path and default handling** – normalises project directories, creates missing folders, and fills defaults for SAM options.
+- **Session memory** – remembers the most recent SAM project and default function so follow-up prompts like “build the project and locally invoke it” re-use the right directory.
+- **Safeguarded invokes** – always asks for confirmation before running `sam_local_invoke` so you can double-check the target project/function.
 - **Streaming feedback** – logs every MCP request/response so you can see exactly what the SAM CLI returned.
 
 ## Prerequisites
@@ -22,7 +24,7 @@ The repo ships with a ready-to-use config that:
 - Points the LLM client at `http://localhost:11434` and `qwen2.5-coder:7b-instruct`.
 - Sets a system prompt reminding the model to respond with JSON when invoking tools.
 
-Override values (e.g. model name or AWS profile) directly in `bridge_config.json`. Set `SAM_PROJECT_BASE` to change the fallback directory the bridge uses when a prompt omits `project_directory`.
+Override values (e.g. model name or AWS profile) directly in `bridge_config.json`. When `sam_init` prompts omit a path, the bridge writes projects to `/Users/srirammv/seagl/aws-sam-projects` unless you override `SAM_PROJECT_BASE` (env var). Runtime defaults follow the env vars `SAM_DEFAULT_RUNTIME` (`python3.10`), `SAM_DEFAULT_ARCHITECTURE` (`arm64`), and `SAM_DEFAULT_DEPENDENCY_MANAGER` (`pip`). The bridge also caches the last project directory and function so vague requests (“build the project and locally invoke it”) re-use that context; tune the fallback function via `SAM_DEFAULT_FUNCTION` (default `HelloWorldFunction`).
 
 ## Run the bridge
 ```bash
@@ -61,7 +63,7 @@ LOG_LEVEL=info npm run run-once -- 'build the project …'
 
 ## Customising behaviour
 - **Keywords:** update `EXTRA_KEYWORDS` in `src/tool-registry.ts` to teach the bridge new phrases.
-- **Defaults:** tweak `DEFAULT_SAM_PROJECT_BASE` in `src/bridge.ts` or expand the fallback logic for missing parameters.
+- **Defaults:** tweak the `SAM_*` env vars (see `.env.template`) or adjust the fallback logic in `src/bridge.ts` if you need different remembered-project behavior.
 - **Models:** change `llm.model` in `bridge_config.json` to any Ollama model that handles JSON-format instructions reliably.
 
 ## Troubleshooting

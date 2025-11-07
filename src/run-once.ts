@@ -1,7 +1,22 @@
+import readline from 'readline';
 import { loadBridgeConfig } from './config';
 import { MCPLLMBridge } from './bridge';
 import { logger } from './logger';
 import { BridgeConfig } from './types';
+
+function promptYesNo(question: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stdout
+    });
+    rl.question(question, (answer) => {
+      rl.close();
+      const normalized = answer.trim().toLowerCase();
+      resolve(normalized === 'y' || normalized === 'yes');
+    });
+  });
+}
 
 async function main() {
   const prompt = process.argv.slice(2).join(' ').trim();
@@ -20,7 +35,12 @@ async function main() {
       ...configFile.llm!,
       systemPrompt: configFile.systemPrompt
     },
-    systemPrompt: configFile.systemPrompt
+    systemPrompt: configFile.systemPrompt,
+    confirmLocalInvoke: async (context) => {
+      return promptYesNo(
+        `About to run sam_local_invoke in ${context.projectDirectory} targeting ${context.resourceName}. Proceed? (y/N): `
+      );
+    }
   };
 
   const bridge = new MCPLLMBridge(bridgeConfig);

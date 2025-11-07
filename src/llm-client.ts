@@ -57,6 +57,10 @@ export class LLMClient {
     logger.debug("Tool registry set with tools:", registry.getAllTools());
   }
 
+  public setExpectedTool(toolName: string | null) {
+    this.currentTool = toolName;
+  }
+
   public async listTools(): Promise<void> {
     logger.info("===== Available Tools =====");
     if (this.tools.length === 0) {
@@ -166,6 +170,74 @@ export class LLMClient {
     return formattedMessages;
   }
 
+  private formatToolContent(
+    toolName?: string,
+    summary?: string,
+    rawOutput?: string,
+  ): string {
+    const label = toolName ?? "tool";
+    if (summary && summary.trim().length > 0) {
+      return `[${label}] ${summary.trim()}`;
+    }
+
+    if (!rawOutput || rawOutput.trim().length === 0) {
+      return `[${label}] (no output provided)`;
+    }
+
+    const extracted = this.tryExtractMessage(rawOutput);
+    if (extracted) {
+      return `[${label}] ${extracted}`;
+    }
+
+    return `[${label}] ${rawOutput}`;
+  }
+
+  private tryExtractMessage(rawOutput: string): string | null {
+    const parsed = this.safeJsonParse(rawOutput);
+    if (!parsed || typeof parsed !== "object") {
+      return null;
+    }
+
+    if (
+      typeof (parsed as any).message === "string" &&
+      (parsed as any).message.trim().length > 0
+    ) {
+      return (parsed as any).message.trim();
+    }
+
+    if (
+      typeof (parsed as any).output === "string" &&
+      (parsed as any).output.trim().length > 0
+    ) {
+      return (parsed as any).output.trim();
+    }
+
+    if (Array.isArray((parsed as any).content)) {
+      for (const item of (parsed as any).content) {
+        if (item?.type === "text" && typeof item.text === "string") {
+          const inner = this.safeJsonParse(item.text);
+          if (inner && typeof inner.message === "string") {
+            return inner.message.trim();
+          }
+          if (inner && typeof inner.output === "string") {
+            return inner.output.trim();
+          }
+          return item.text.trim();
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private safeJsonParse(value: string): any | null {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+
   async invokeWithPrompt(prompt: string) {
     if (!this.ollamaProcess) {
       logger.debug("Starting new Ollama instance...");
@@ -219,7 +291,14 @@ export class LLMClient {
     return this.invoke([]);
   }
 
-  async invoke(toolResults: any[] = []) {
+  async invoke(
+    toolResults: Array<{
+      tool_call_id: string;
+      output: string;
+      tool_name?: string;
+      summary?: string;
+    }> = [],
+  ) {
     try {
       if (toolResults.length > 0) {
         for (const result of toolResults) {
@@ -234,13 +313,21 @@ export class LLMClient {
                 .join("\n");
               this.messages.push({
                 role: "tool",
-                content,
+                content: this.formatToolContent(
+                  result.tool_name,
+                  result.summary,
+                  content,
+                ),
                 tool_call_id: result.tool_call_id,
               });
             } else {
               this.messages.push({
                 role: "tool",
-                content: String(toolOutput),
+                content: this.formatToolContent(
+                  result.tool_name,
+                  result.summary,
+                  String(toolOutput),
+                ),
                 tool_call_id: result.tool_call_id,
               });
             }
@@ -248,7 +335,11 @@ export class LLMClient {
             // If not JSON, use as-is
             this.messages.push({
               role: "tool",
-              content: String(toolOutput),
+              content: this.formatToolContent(
+                result.tool_name,
+                result.summary,
+                String(toolOutput),
+              ),
               tool_call_id: result.tool_call_id,
             });
           }

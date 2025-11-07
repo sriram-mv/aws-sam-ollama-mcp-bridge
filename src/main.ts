@@ -32,7 +32,14 @@ async function main() {
       mcpServerName: 'filesystem',
       mcpServers: configFile.mcpServers,           // All MCPs including Flux
       llmConfig: configFile.llm!,
-      systemPrompt: configFile.systemPrompt
+      systemPrompt: configFile.systemPrompt,
+      confirmLocalInvoke: async (context) => {
+        const answer = await question(
+          `About to run sam_local_invoke in ${context.projectDirectory} targeting ${context.resourceName}. Proceed? (y/N): `
+        );
+        const normalized = answer.trim().toLowerCase();
+        return normalized === 'y' || normalized === 'yes';
+      }
     };
 
     logger.info('Initializing bridge with MCPs:', Object.keys(configFile.mcpServers).join(', '));

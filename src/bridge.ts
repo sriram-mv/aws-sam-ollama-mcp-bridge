@@ -1,7 +1,12 @@
 import { MCPClient } from "./mcp-client";
 import { LLMClient } from "./llm-client";
 import { logger } from "./logger";
-import { BridgeConfig, Tool, ServerParameters } from "./types";
+import {
+  BridgeConfig,
+  Tool,
+  ServerParameters,
+  LocalInvokeConfirmationContext,
+} from "./types";
 import { DynamicToolRegistry } from "./tool-registry";
 import fs from "fs/promises";
 import path from "path";
@@ -9,6 +14,25 @@ import os from "os";
 
 interface MCPMap {
   [key: string]: MCPClient;
+}
+
+interface LastSamProjectContext {
+  name: string;
+  directory: string;
+  runtime?: string;
+  architecture?: string;
+  dependencyManager?: string;
+  lastFunction?: string;
+}
+
+interface ToolExecutionSummary {
+  toolName: string;
+  args: Record<string, any>;
+  success: boolean;
+  skipped?: boolean;
+  error?: string;
+  message?: string;
+  rawOutput?: string;
 }
 
 export interface MCPLLMBridge {
@@ -25,6 +49,11 @@ export class MCPLLMBridge implements MCPLLMBridge {
   private mcpClients: MCPMap = {};
   private toolToMcp: { [toolName: string]: MCPClient } = {};
   private toolRegistry: DynamicToolRegistry;
+  private lastSamProject: LastSamProjectContext | null = null;
+  private readonly baseSystemPrompt: string | null;
+  private confirmLocalInvoke?: (
+    context: LocalInvokeConfirmationContext,
+  ) => Promise<boolean>;
   public llmClient: LLMClient;
   public tools: any[] = [];
 
@@ -34,6 +63,8 @@ export class MCPLLMBridge implements MCPLLMBridge {
     this.mcpClients["primary"] = new MCPClient(bridgeConfig.mcpServer);
     this.llmClient = new LLMClient(bridgeConfig.llmConfig);
     this.toolRegistry = new DynamicToolRegistry();
+    this.confirmLocalInvoke = bridgeConfig.confirmLocalInvoke;
+    this.baseSystemPrompt = bridgeConfig.systemPrompt ?? null;
 
     // Initialize other MCP clients if available
     if (bridgeConfig.mcpServers) {
@@ -129,10 +160,12 @@ export class MCPLLMBridge implements MCPLLMBridge {
           this.llmClient.systemPrompt = instructions;
           logger.debug("Using tool-specific instructions:", instructions);
         }
+        this.llmClient.setExpectedTool(detectedTool);
       }
 
+      const promptForLLM = this.augmentPromptWithContext(message);
       logger.info("Sending message to LLM...");
-      let response = await this.llmClient.invokeWithPrompt(message);
+      let response = await this.llmClient.invokeWithPrompt(promptForLLM);
       logger.info(`LLM response received, isToolCall: ${response.isToolCall}`);
       logger.debug("Raw LLM response:", JSON.stringify(response, null, 2));
 
@@ -147,6 +180,7 @@ export class MCPLLMBridge implements MCPLLMBridge {
       }
       const seenToolCalls = new Set(); // Track seen tool calls to detect loops
       let allToolResults: any[] = []; // Store all tool results for final compilation
+      const executionSummaries: ToolExecutionSummary[] = [];
 
       while (
         response.isToolCall &&
@@ -193,6 +227,7 @@ export class MCPLLMBridge implements MCPLLMBridge {
             this.llmClient.systemPrompt = upcomingInstructions;
             logger.debug("Updated instructions for tool:", upcomingTool);
           }
+          this.llmClient.setExpectedTool(upcomingTool);
         }
 
         // Check for repeated tool calls
@@ -221,7 +256,11 @@ export class MCPLLMBridge implements MCPLLMBridge {
           logger.info("Sending final prompt with compiled results");
           const finalResponse =
             await this.llmClient.invokeWithPrompt(finalPrompt);
-          return finalResponse.content;
+          this.llmClient.setExpectedTool(null);
+          return this.composeFinalResponse(
+            finalResponse.content,
+            executionSummaries,
+          );
         }
 
         seenToolCalls.add(currentToolCall);
@@ -230,11 +269,18 @@ export class MCPLLMBridge implements MCPLLMBridge {
         logger.info(
           `Processing tool calls iteration ${iterationCount}/${maxIterations}`,
         );
-        const toolResponses = await this.handleToolCalls(response.toolCalls);
+        const {
+          toolResponses,
+          executionSummaries: iterationSummaries,
+        } = await this.handleToolCalls(response.toolCalls);
         logger.info("Tool calls completed, sending results back to LLM");
 
         // Store all tool responses for potential final compilation
         allToolResults = allToolResults.concat(toolResponses);
+        executionSummaries.push(...iterationSummaries);
+        this.llmClient.systemPrompt = this.buildPostToolSystemPrompt(
+          executionSummaries,
+        );
 
         const nextExpectedTool = detectedTools[iterationCount];
         if (nextExpectedTool) {
@@ -247,6 +293,9 @@ export class MCPLLMBridge implements MCPLLMBridge {
               nextExpectedTool,
             );
           }
+          this.llmClient.setExpectedTool(nextExpectedTool);
+        } else {
+          this.llmClient.setExpectedTool(null);
         }
 
         // Add specific instruction to encourage final answer after tool call
@@ -280,14 +329,26 @@ export class MCPLLMBridge implements MCPLLMBridge {
         }
 
         // Force the LLM to give a final answer with the compiled results
-        const finalPrompt = `${message}\n\n${compiledResults}\n\nBased on these search results, please provide a comprehensive answer. Do not make another search request.`;
+        const summaryForPrompt = this.describeExecutionSummaries(
+          executionSummaries,
+          "•",
+        );
+        const finalPrompt = `${message}\n\n${compiledResults}\n\nActions already completed:\n${summaryForPrompt}\n\nBased on the executed tools above, start your response by stating which actions succeeded or failed (matching the summary), then offer next steps if needed. Do not make another search request and respond in natural language, not JSON.`;
         logger.info("Sending final prompt with compiled results");
+        const finalPromptWithContext = this.augmentPromptWithContext(
+          finalPrompt,
+        );
+        this.llmClient.setExpectedTool(null);
         const finalResponse =
-          await this.llmClient.invokeWithPrompt(finalPrompt);
-        return finalResponse.content;
+          await this.llmClient.invokeWithPrompt(finalPromptWithContext);
+        return this.composeFinalResponse(
+          finalResponse.content,
+          executionSummaries,
+        );
       }
 
-      return response.content;
+      this.llmClient.setExpectedTool(null);
+      return this.composeFinalResponse(response.content, executionSummaries);
     } catch (error: any) {
       const errorMsg = error?.message || String(error);
       logger.error(`Error processing message: ${errorMsg}`);
@@ -295,8 +356,14 @@ export class MCPLLMBridge implements MCPLLMBridge {
     }
   }
 
-  private async handleToolCalls(toolCalls: any[]): Promise<any[]> {
-    const toolResponses = [];
+  private async handleToolCalls(
+    toolCalls: any[],
+  ): Promise<{
+    toolResponses: any[];
+    executionSummaries: ToolExecutionSummary[];
+  }> {
+    const toolResponses: any[] = [];
+    const executionSummaries: ToolExecutionSummary[] = [];
 
     for (const toolCall of toolCalls) {
       try {
@@ -368,12 +435,14 @@ export class MCPLLMBridge implements MCPLLMBridge {
         }
 
         if (requestedName === "sam_init") {
+          if (!toolArgs.runtime) {
+            toolArgs.runtime = SAM_DEFAULT_RUNTIME;
+          }
+
           if (!toolArgs.dependency_manager) {
-            toolArgs.dependency_manager = toolArgs.runtime?.startsWith("python")
-              ? "pip"
-              : toolArgs.runtime?.startsWith("nodejs")
+            toolArgs.dependency_manager = toolArgs.runtime?.startsWith("nodejs")
               ? "npm"
-              : "pip";
+              : SAM_DEFAULT_DEPENDENCY_MANAGER;
           }
 
           if (!toolArgs.application_template) {
@@ -381,11 +450,40 @@ export class MCPLLMBridge implements MCPLLMBridge {
           }
 
           if (!toolArgs.architecture) {
-            toolArgs.architecture = "x86_64";
+            toolArgs.architecture = SAM_DEFAULT_ARCHITECTURE;
           }
 
           if (!toolArgs.package_type) {
             toolArgs.package_type = "Zip";
+          }
+        }
+
+        this.applyProjectContextDefaults(requestedName, toolArgs);
+
+        if (requestedName === "sam_local_invoke") {
+          const confirmed = await this.confirmSamLocalInvoke(toolArgs);
+          if (!confirmed) {
+            logger.info(
+              "[Bridge] User declined sam_local_invoke; skipping execution.",
+            );
+            const cancellationPayload = {
+              success: false,
+              error: "sam_local_invoke cancelled by user request",
+            };
+            toolResponses.push({
+              tool_call_id: toolCall.id,
+              output: JSON.stringify(cancellationPayload),
+              tool_name: requestedName,
+              summary: cancellationPayload.error,
+            });
+            executionSummaries.push({
+              toolName: requestedName,
+              args: { ...toolArgs },
+              success: false,
+              skipped: true,
+              error: cancellationPayload.error,
+            });
+            continue;
           }
         }
 
@@ -410,20 +508,43 @@ export class MCPLLMBridge implements MCPLLMBridge {
             : JSON.stringify(result, null, 2);
         logger.info(`[MCP] Tool response payload: ${trimmedResult}`);
 
+        this.updateProjectContextFromTool(requestedName, toolArgs);
+
+        const parsedDetails = this.extractToolResultDetails(result);
         toolResponses.push({
           tool_call_id: toolCall.id,
+          tool_name: requestedName,
           output: typeof result === "string" ? result : JSON.stringify(result),
+          summary: parsedDetails.message,
+        });
+        executionSummaries.push({
+          toolName: requestedName,
+          args: { ...toolArgs },
+          success:
+            parsedDetails.success !== undefined
+              ? parsedDetails.success
+              : true,
+          message: parsedDetails.message,
+          rawOutput: parsedDetails.rawOutput,
         });
       } catch (error: any) {
         logger.error(`[MCP] Tool execution failed with error:`, error);
         toolResponses.push({
           tool_call_id: toolCall.id,
           output: `Error: ${error?.message || String(error)}`,
+          tool_name: toolCall.function.name,
+        });
+        executionSummaries.push({
+          toolName: toolCall.function.name,
+          args: {},
+          success: false,
+          error: error?.message || String(error),
+          rawOutput: error?.message || String(error),
         });
       }
     }
 
-    return toolResponses;
+    return { toolResponses, executionSummaries };
   }
 
   async setTools(tools: any[]): Promise<void> {
@@ -447,8 +568,317 @@ export class MCPLLMBridge implements MCPLLMBridge {
       await client.close();
     }
   }
+
+  private augmentPromptWithContext(message: string): string {
+    if (!this.lastSamProject) {
+      return message;
+    }
+    const details = [
+      `last SAM project "${this.lastSamProject.name}" located at "${this.lastSamProject.directory}"`,
+    ];
+    if (this.lastSamProject.runtime) {
+      details.push(`runtime ${this.lastSamProject.runtime}`);
+    }
+    if (this.lastSamProject.architecture) {
+      details.push(`architecture ${this.lastSamProject.architecture}`);
+    }
+    const functionName =
+      this.lastSamProject.lastFunction ?? DEFAULT_SAM_FUNCTION;
+    details.push(`default function "${functionName}"`);
+
+    const contextNote = `[Bridge context] ${details.join(
+      ", ",
+    )}. Use this project when the user says "the project" or "it" unless they specify another path.`;
+
+    const trimmedMessage = message.trimEnd();
+    if (!trimmedMessage) {
+      return contextNote;
+    }
+    return `${trimmedMessage}\n\n${contextNote}`;
+  }
+
+  private applyProjectContextDefaults(
+    requestedName: string,
+    toolArgs: Record<string, any>,
+  ): void {
+    if (requestedName !== "sam_init" && PROJECT_DIR_TOOLS.has(requestedName)) {
+      if (!toolArgs.project_directory) {
+        if (this.lastSamProject?.directory) {
+          toolArgs.project_directory = this.lastSamProject.directory;
+          logger.info(
+            `[Bridge] Applied remembered project directory: ${toolArgs.project_directory}`,
+          );
+        } else {
+          throw new Error(
+            `No project_directory provided for ${requestedName} and no previous SAM project context is available. Initialize a project first or specify the path explicitly.`,
+          );
+        }
+      }
+    }
+
+    if (requestedName === "sam_local_invoke") {
+      if (!toolArgs.resource_name) {
+        const fallbackFunction =
+          this.lastSamProject?.lastFunction ?? DEFAULT_SAM_FUNCTION;
+        toolArgs.resource_name = fallbackFunction;
+        logger.info(
+          `[Bridge] Applied default resource name: ${toolArgs.resource_name}`,
+        );
+      }
+    }
+  }
+
+  private updateProjectContextFromTool(
+    requestedName: string,
+    toolArgs: Record<string, any>,
+  ): void {
+    if (requestedName === "sam_init" && toolArgs.project_directory) {
+      const projectName =
+        toolArgs.project_name || path.basename(toolArgs.project_directory);
+      this.lastSamProject = {
+        name: projectName,
+        directory: toolArgs.project_directory,
+        runtime: toolArgs.runtime ?? SAM_DEFAULT_RUNTIME,
+        architecture: toolArgs.architecture ?? SAM_DEFAULT_ARCHITECTURE,
+        dependencyManager:
+          toolArgs.dependency_manager ?? SAM_DEFAULT_DEPENDENCY_MANAGER,
+        lastFunction: DEFAULT_SAM_FUNCTION,
+      };
+      return;
+    }
+
+    if (PROJECT_DIR_TOOLS.has(requestedName) && toolArgs.project_directory) {
+      const projectName =
+        toolArgs.project_name ??
+        this.lastSamProject?.name ??
+        path.basename(toolArgs.project_directory);
+      this.lastSamProject = {
+        name: projectName,
+        directory: toolArgs.project_directory,
+        runtime: toolArgs.runtime ?? this.lastSamProject?.runtime,
+        architecture: toolArgs.architecture ?? this.lastSamProject?.architecture,
+        dependencyManager:
+          toolArgs.dependency_manager ?? this.lastSamProject?.dependencyManager,
+        lastFunction:
+          this.lastSamProject?.lastFunction ?? DEFAULT_SAM_FUNCTION,
+      };
+    }
+
+    if (requestedName === "sam_local_invoke" && this.lastSamProject) {
+      if (toolArgs.resource_name) {
+        this.lastSamProject.lastFunction = toolArgs.resource_name;
+      }
+    }
+  }
+
+  private async confirmSamLocalInvoke(
+    toolArgs: Record<string, any>,
+  ): Promise<boolean> {
+    if (!this.confirmLocalInvoke) {
+      return true;
+    }
+
+    const context: LocalInvokeConfirmationContext = {
+      projectDirectory:
+        toolArgs.project_directory ??
+        this.lastSamProject?.directory ??
+        DEFAULT_SAM_PROJECT_BASE,
+      resourceName:
+        toolArgs.resource_name ??
+        this.lastSamProject?.lastFunction ??
+        DEFAULT_SAM_FUNCTION,
+      runtime: this.lastSamProject?.runtime ?? SAM_DEFAULT_RUNTIME,
+      architecture: this.lastSamProject?.architecture ?? SAM_DEFAULT_ARCHITECTURE,
+    };
+
+    try {
+      return await this.confirmLocalInvoke(context);
+    } catch (error: any) {
+      logger.error(
+        `[Bridge] Failed to confirm sam_local_invoke: ${
+          error?.message || String(error)
+        }`,
+      );
+      return false;
+    }
+  }
+
+  private buildPostToolSystemPrompt(
+    executionSummaries: ToolExecutionSummary[],
+  ): string {
+    const summaryBlock = this.describeExecutionSummaries(executionSummaries, "•");
+    const base = this.baseSystemPrompt?.trim();
+    const instructions = [
+      "You have already executed the tools listed below; treat the summary as ground truth.",
+      "Begin your response by explicitly stating which actions succeeded or failed, matching the wording in the summary.",
+      "Do not claim a failure when the summary shows success, and do not output JSON unless the user asked for it.",
+      "Only request another tool if additional work is required based on the user's latest request.",
+    ].join(" ");
+    if (base && base.length > 0) {
+      return `${base}\n\n${summaryBlock}\n\n${instructions}`;
+    }
+    return `${summaryBlock}\n\n${instructions}`;
+  }
+
+  private describeExecutionSummaries(
+    executionSummaries: ToolExecutionSummary[],
+    bullet: string,
+  ): string {
+    if (!executionSummaries.length) {
+      return `${bullet} No tools have been executed yet.`;
+    }
+
+    return executionSummaries
+      .map(
+        (summary) => `${bullet} ${this.formatExecutionSummary(summary)}`,
+      )
+      .join("\n");
+  }
+
+  private formatExecutionSummary(summary: ToolExecutionSummary): string {
+    const status = summary.skipped
+      ? "skipped"
+      : summary.success
+      ? "succeeded"
+      : "failed";
+    const details: string[] = [];
+    const projectDir =
+      summary.args?.project_directory || this.lastSamProject?.directory;
+    if (projectDir) {
+      details.push(`project ${projectDir}`);
+    }
+    if (summary.toolName === "sam_local_invoke") {
+      const fnName =
+        summary.args?.resource_name ||
+        this.lastSamProject?.lastFunction ||
+        DEFAULT_SAM_FUNCTION;
+      details.push(`function ${fnName}`);
+    }
+    if (!summary.success && summary.error) {
+      details.push(summary.error);
+    }
+    const detailText = details.length ? ` (${details.join(", ")})` : "";
+    const base = `${summary.toolName} ${status}${detailText}`;
+    if (summary.message) {
+      return `${base}: ${summary.message}`;
+    }
+    return base;
+  }
+
+  private composeFinalResponse(
+    llmContent: string,
+    executionSummaries: ToolExecutionSummary[],
+  ): string {
+    if (!executionSummaries.length) {
+      return llmContent;
+    }
+
+    const summaryBlock = `Completed actions:\n${this.describeExecutionSummaries(
+      executionSummaries,
+      "-",
+    )}`;
+    if (!llmContent || !llmContent.trim()) {
+      return summaryBlock;
+    }
+    return `${summaryBlock}\n\nModel response:\n${llmContent.trim()}`;
+  }
+
+  private extractToolResultDetails(
+    result: any,
+  ): {
+    success?: boolean;
+    message?: string;
+    rawOutput: string;
+  } {
+    const rawOutput =
+      typeof result === "string" ? result : JSON.stringify(result);
+
+    const parsedTopLevel =
+      typeof result === "string" ? safeJsonParse(result) : result;
+    if (!parsedTopLevel || typeof parsedTopLevel !== "object") {
+      return { rawOutput };
+    }
+
+    let success: boolean | undefined =
+      typeof parsedTopLevel.success === "boolean"
+        ? parsedTopLevel.success
+        : undefined;
+    let message: string | undefined =
+      typeof parsedTopLevel.message === "string"
+        ? parsedTopLevel.message.trim()
+        : undefined;
+
+    const inspectInnerPayload = (payload: any) => {
+      if (!payload || typeof payload !== "object") {
+        return;
+      }
+      if (
+        typeof payload.message === "string" &&
+        payload.message.trim().length > 0 &&
+        !message
+      ) {
+        message = payload.message.trim();
+      }
+      if (
+        typeof payload.output === "string" &&
+        payload.output.trim().length > 0 &&
+        !message
+      ) {
+        message = payload.output.trim();
+      }
+      if (typeof payload.success === "boolean" && success === undefined) {
+        success = payload.success;
+      }
+    };
+
+    if (Array.isArray((parsedTopLevel as any).content)) {
+      for (const item of (parsedTopLevel as any).content) {
+        if (item?.type === "text" && typeof item.text === "string") {
+          const inner = safeJsonParse(item.text);
+          if (inner) {
+            inspectInnerPayload(inner);
+          } else if (!message) {
+            message = item.text.trim();
+          }
+        }
+      }
+    }
+
+    inspectInnerPayload(parsedTopLevel);
+
+    if (typeof (parsedTopLevel as any).isError === "boolean") {
+      success =
+        success !== undefined ? success : !(parsedTopLevel as any).isError;
+    }
+
+    return { success, message, rawOutput };
+  }
 }
-const DEFAULT_SAM_PROJECT_BASE =
-  process.env.SAM_PROJECT_BASE !== undefined
-    ? path.resolve(process.env.SAM_PROJECT_BASE)
-    : path.resolve(process.cwd(), "../aws-sam-projects");
+
+function safeJsonParse(value: string): any | null {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+const DEFAULT_SAM_PROJECT_BASE = path.resolve(
+  process.env.SAM_PROJECT_BASE ?? "/Users/srirammv/seagl/aws-sam-projects",
+);
+const SAM_DEFAULT_RUNTIME = process.env.SAM_DEFAULT_RUNTIME ?? "python3.10";
+const SAM_DEFAULT_ARCHITECTURE =
+  process.env.SAM_DEFAULT_ARCHITECTURE ?? "arm64";
+const SAM_DEFAULT_DEPENDENCY_MANAGER =
+  process.env.SAM_DEFAULT_DEPENDENCY_MANAGER ?? "pip";
+const DEFAULT_SAM_FUNCTION =
+  process.env.SAM_DEFAULT_FUNCTION ?? "HelloWorldFunction";
+const PROJECT_DIR_TOOLS = new Set<string>([
+  "sam_init",
+  "sam_build",
+  "sam_local_invoke",
+  "sam_local_start_api",
+  "sam_local_start_lambda",
+  "sam_deploy",
+  "sam_sync",
+  "sam_package",
+]);
